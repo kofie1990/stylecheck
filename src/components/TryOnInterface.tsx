@@ -3,9 +3,10 @@
 import { useState, useRef, useCallback } from "react";
 import Image from "next/image";
 import { motion, AnimatePresence } from "framer-motion";
-import { Upload, Camera, Sparkles, ArrowRight, RotateCcw, User, X, AlertCircle, Download, CreditCard } from "lucide-react";
+import { Upload, Camera, Sparkles, ArrowRight, RotateCcw, User, X, AlertCircle, Download } from "lucide-react";
 import { supabase } from "@/lib/supabase/client";
 import Link from "next/link";
+import { openPaystack } from "@/hooks/usePaystack";
 
 type Gender = "female" | "male" | null;
 type HairstyleSource = "preset" | "custom" | null;
@@ -54,7 +55,7 @@ export function TryOnInterface() {
     const [isDragging, setIsDragging] = useState(false);
 
     const [showPaymentModal, setShowPaymentModal] = useState(false);
-    const [checkingPayment, setCheckingPayment] = useState(false);
+    const [pendingPortraitData, setPendingPortraitData] = useState<string | null>(null);
 
     const customFileRef = useRef<HTMLInputElement>(null);
     const portraitFileRef = useRef<HTMLInputElement>(null);
@@ -66,49 +67,105 @@ export function TryOnInterface() {
         setStep("style-source");
     };
 
-    const handleStyleSelection = async () => {
-        if (styleSource === "preset" && !selectedStyle) return;
-        if (styleSource === "custom" && !customStyleImage) return;
-
-        setCheckingPayment(true);
-
-        // Check local credit
-        const anonCredits = parseInt(localStorage.getItem('anon_credits') || "0");
-        if (anonCredits > 0) {
-            setCheckingPayment(false);
-            setStep("portrait");
-            return;
+    const uploadPortraitToStorage = async (dataUrl: string, userId: string): Promise<string | null> => {
+        try {
+            const base64 = dataUrl.split(',')[1];
+            const bytes = atob(base64);
+            const array = new Uint8Array(bytes.length);
+            for (let i = 0; i < bytes.length; i++) array[i] = bytes.charCodeAt(i);
+            const blob = new Blob([array], { type: 'image/jpeg' });
+            const path = `${userId}/${Date.now()}-portrait.jpg`;
+            const { error } = await supabase.storage.from('hairstyle-sessions').upload(path, blob, {
+                contentType: 'image/jpeg',
+                upsert: false
+            });
+            if (error) { console.error('Storage upload error:', error); return null; }
+            return path;
+        } catch (e) {
+            console.error('Portrait upload failed:', e);
+            return null;
         }
-
-        // Check supabase sub
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session) {
-            const { data: prof } = await supabase.from('profiles').select('subscription_status').eq('id', session.user.id).single();
-            if (prof && (prof.subscription_status === 'monthly' || prof.subscription_status === 'yearly')) {
-                setCheckingPayment(false);
-                setStep("portrait");
-                return;
-            }
-        }
-
-        setCheckingPayment(false);
-        setShowPaymentModal(true);
     };
 
-    const handlePaymentSuccess = async () => {
-        setShowPaymentModal(false);
+    const handleStyleSelection = () => {
+        if (styleSource === "preset" && !selectedStyle) return;
+        if (styleSource === "custom" && !customStyleImage) return;
+        setStep("portrait");
+    };
 
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session) {
-            await supabase.from('transactions').insert([{
-                profile_id: session.user.id,
-                amount: 10,
-                type: 'single_look'
-            }]);
-        } else {
-            localStorage.setItem('anon_credits', "1");
+    const runGeneration = async (dataUrl: string, paystackRef?: string) => {
+        setStep("generating");
+        setError(null);
+        setGeneratedImage(null);
+
+        try {
+            let referenceImageData = customStyleImage;
+            if (styleSource === "preset" && selectedStyle?.image) {
+                const res = await fetch(selectedStyle.image);
+                const blob = await res.blob();
+                const tempFile = new File([blob], "preset.jpg", { type: blob.type || "image/jpeg" });
+                referenceImageData = await handleFileToDataUrl(tempFile);
+            }
+
+            let lastError = "";
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const response = await fetch("/api/generate", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        image_url: dataUrl,
+                        reference_image_url: referenceImageData,
+                        target_hairstyle: selectedStyle?.falStyle || "long_hair",
+                        hair_color: selectedStyle?.falColor || "natural",
+                    }),
+                });
+
+                const data = await response.json();
+
+                if (response.status === 503) {
+                    lastError = data.error || "Model is warming up...";
+                    await new Promise(r => setTimeout(r, 15000));
+                    continue;
+                }
+
+                if (!response.ok) throw new Error(data.error || "Generation failed");
+
+                setGeneratedImage(data.image_url);
+                setStep("result");
+
+                // Save portrait to storage + record transaction for signed-in users
+                const { data: { session } } = await supabase.auth.getSession();
+                if (session) {
+                    const portraitPath = await uploadPortraitToStorage(dataUrl, session.user.id);
+                    await supabase.from('transactions').insert([{
+                        profile_id: session.user.id,
+                        amount: paystackRef ? 10 : 0,
+                        type: paystackRef ? 'single_look' : 'subscription_use',
+                        paystack_ref: paystackRef || null,
+                        portrait_path: portraitPath,
+                        result_url: data.image_url
+                    }]);
+                }
+                return;
+            }
+            throw new Error(lastError || "Model took too long to load. Please try again.");
+        } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : "Something went wrong. Please try again.";
+            setError(message);
+            setStep("result");
         }
+    };
 
+    const handlePaymentSuccess = async (reference: string, portrait: string) => {
+        setPendingPortraitData(null);
+        localStorage.setItem('anon_credits', "0");
+        await runGeneration(portrait, reference);
+    };
+
+    const handlePaymentCancel = () => {
+        setShowPaymentModal(false);
+        setPendingPortraitData(null);
+        setPortraitImage(null);
         setStep("portrait");
     };
 
@@ -130,58 +187,34 @@ export function TryOnInterface() {
         if (!file.type.startsWith("image/")) return;
         const dataUrl = await handleFileToDataUrl(file);
         setPortraitImage(dataUrl);
-        setStep("generating");
-        setError(null);
-        setGeneratedImage(null);
 
-        try {
-            // Retry logic for 503 (model warming up)
-            let lastError = "";
-            for (let attempt = 0; attempt < 3; attempt++) {
-                const response = await fetch("/api/generate", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        image_url: dataUrl,
-                        target_hairstyle: selectedStyle?.falStyle || "long_hair",
-                        hair_color: selectedStyle?.falColor || "natural",
-                    }),
+        // Check if payment is needed
+        const anonCredits = parseInt(localStorage.getItem('anon_credits') || "0");
+        const { data: { session } } = await supabase.auth.getSession();
+        let hasSub = false;
+        if (session) {
+            const { data: prof } = await supabase.from('profiles').select('subscription_status').eq('id', session.user.id).maybeSingle();
+            if (prof && (prof.subscription_status === 'monthly' || prof.subscription_status === 'yearly')) hasSub = true;
+        }
+
+        if (hasSub || anonCredits > 0) {
+            // Has access — go straight to generation
+            if (!hasSub) localStorage.setItem('anon_credits', "0");
+            await runGeneration(dataUrl);
+        } else {
+            // Needs to pay — store portrait and show Paystack
+            setPendingPortraitData(dataUrl);
+            const email = session?.user?.email || `guest_${Date.now()}@stylecheck.com`;
+            try {
+                await openPaystack({
+                    email,
+                    amountGHS: 10,
+                    onSuccess: (ref) => handlePaymentSuccess(ref, dataUrl),
+                    onCancel: handlePaymentCancel,
                 });
-
-                const data = await response.json();
-
-                if (response.status === 503) {
-                    lastError = data.error || "Model is warming up...";
-                    // Wait 15s before retrying
-                    await new Promise(r => setTimeout(r, 15000));
-                    continue;
-                }
-
-                if (!response.ok) {
-                    throw new Error(data.error || "Generation failed");
-                }
-
-                setGeneratedImage(data.image_url);
-
-                // Deduct credit
-                const { data: { session } } = await supabase.auth.getSession();
-                let hasSub = false;
-                if (session) {
-                    const { data: prof } = await supabase.from('profiles').select('subscription_status').eq('id', session.user.id).single();
-                    if (prof && (prof.subscription_status === 'monthly' || prof.subscription_status === 'yearly')) hasSub = true;
-                }
-                if (!hasSub) {
-                    localStorage.setItem('anon_credits', "0");
-                }
-
-                setStep("result");
-                return;
+            } catch {
+                handlePaymentCancel();
             }
-            throw new Error(lastError || "Model took too long to load. Please try again.");
-        } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : "Something went wrong. Please try again.";
-            setError(message);
-            setStep("result");
         }
     };
 
@@ -208,42 +241,6 @@ export function TryOnInterface() {
 
     return (
         <div className="w-full relative">
-            <AnimatePresence>
-                {showPaymentModal && (
-                    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-                        <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="bg-white text-black p-8 rounded-3xl max-w-sm w-full relative">
-                            <button onClick={() => setShowPaymentModal(false)} className="absolute top-4 right-4 text-gray-400 hover:text-black"><X className="w-5 h-5" /></button>
-                            <div className="text-center mb-6">
-                                <div className="w-12 h-12 bg-[#09a58b] rounded-full mx-auto flex items-center justify-center mb-4">
-                                    <CreditCard className="w-6 h-6 text-white" />
-                                </div>
-                                <h2 className="text-xl font-bold">Paystack Checkout</h2>
-                                <p className="text-sm text-gray-500 mt-1">Single Look Test Generation</p>
-                            </div>
-                            <div className="bg-gray-50 p-4 rounded-xl mb-6 text-center">
-                                <p className="text-3xl font-bold mt-1">₵10</p>
-                            </div>
-                            <button
-                                onClick={() => {
-                                    setCheckingPayment(true);
-                                    setTimeout(() => {
-                                        setCheckingPayment(false);
-                                        handlePaymentSuccess();
-                                    }, 1500);
-                                }}
-                                disabled={checkingPayment}
-                                className="w-full bg-[#09a58b] text-white py-4 rounded-xl font-medium tracking-wide hover:bg-[#088c76] transition-colors disabled:opacity-70 disabled:cursor-not-allowed mb-3"
-                            >
-                                {checkingPayment ? "Processing..." : "Pay 10 GHS Now"}
-                            </button>
-                            <div className="text-center text-sm">
-                                <span className="text-gray-500">Want unlimited looks?</span> <Link href="/pricing" className="text-[#09a58b] font-medium hover:underline">Subscribe</Link>
-                            </div>
-                        </motion.div>
-                    </motion.div>
-                )}
-            </AnimatePresence>
-
             <AnimatePresence mode="wait">
 
                 {/* STEP 1: GENDER SELECTION */}
@@ -408,14 +405,14 @@ export function TryOnInterface() {
 
                         <button
                             onClick={handleStyleSelection}
-                            disabled={checkingPayment || !styleSource || (styleSource === "preset" && !selectedStyle) || (styleSource === "custom" && !customStyleImage)}
+                            disabled={!styleSource || (styleSource === "preset" && !selectedStyle) || (styleSource === "custom" && !customStyleImage)}
                             className={`flex items-center gap-2 px-8 py-4 rounded-full font-medium tracking-wide transition-all duration-300 ${(styleSource === "preset" && selectedStyle) || (styleSource === "custom" && customStyleImage)
                                 ? "bg-atelier-accent text-black shadow-[0_0_20px_rgba(194,166,117,0.3)] hover:scale-105"
                                 : "bg-white/10 text-atelier-muted/50 cursor-not-allowed"
                                 }`}
                         >
-                            {checkingPayment ? "Checking Authorization..." : "Continue to Portrait"}
-                            {!checkingPayment && <ArrowRight className="w-4 h-4 ml-2" />}
+                            Continue to Portrait
+                            <ArrowRight className="w-4 h-4 ml-2" />
                         </button>
                     </motion.div>
                 )}

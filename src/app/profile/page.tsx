@@ -1,49 +1,35 @@
 "use client";
 
 import { useState, useEffect, Suspense } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import { User, Sparkles, Heart, Clock, ArrowRight, LogOut, CheckCircle2, CreditCard } from "lucide-react";
+import { motion } from "framer-motion";
+import { User, Sparkles, Clock, LogOut, CheckCircle2 } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase/client";
+import { openPaystack } from "@/hooks/usePaystack";
 
-// MOCK PAYSTACK INTEGRATION
-function MockPaystackModal({ amount, plan, onClose, onSuccess }: { amount: number, plan: string, onClose: () => void, onSuccess: () => void }) {
-  const [loading, setLoading] = useState(false);
+function PortraitImage({ storagePath, label }: { storagePath: string; label: string }) {
+  const [url, setUrl] = useState<string | null>(null);
 
-  const handlePay = () => {
-    setLoading(true);
-    setTimeout(() => {
-      setLoading(false);
-      onSuccess();
-    }, 1500);
-  };
+  useEffect(() => {
+    supabase.storage.from('hairstyle-sessions')
+      .createSignedUrl(storagePath, 3600)
+      .then(({ data }) => { if (data?.signedUrl) setUrl(data.signedUrl); });
+  }, [storagePath]);
+
+  if (!url) return (
+    <div className="aspect-square rounded-xl bg-zinc-800 border border-atelier-border/20 flex items-center justify-center">
+      <span className="text-xs text-atelier-muted">Loading...</span>
+    </div>
+  );
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="bg-white text-black p-8 rounded-3xl max-w-sm w-full relative">
-        <button onClick={onClose} className="absolute top-4 right-4 text-gray-400 hover:text-black">✕</button>
-        <div className="text-center mb-6">
-          <div className="w-12 h-12 bg-blue-500 rounded-full mx-auto flex items-center justify-center mb-4">
-            <CreditCard className="w-6 h-6 text-white" />
-          </div>
-          <h2 className="text-xl font-bold">Checkout with Paystack</h2>
-          <p className="text-sm text-gray-500 mt-1">TEST ENVIRONMENT</p>
-        </div>
-        
-        <div className="bg-gray-50 p-4 rounded-xl mb-6 text-center">
-          <p className="text-sm text-gray-500 uppercase tracking-widest">{plan} PLAN</p>
-          <p className="text-3xl font-bold mt-1">₵{amount}</p>
-        </div>
-
-        <button 
-          onClick={handlePay} 
-          disabled={loading}
-          className="w-full bg-[#09a58b] text-white py-4 rounded-xl font-medium tracking-wide hover:bg-[#088c76] transition-colors disabled:opacity-70 disabled:cursor-not-allowed"
-        >
-          {loading ? "Processing..." : "Pay Now"}
-        </button>
-      </motion.div>
+    <div className="relative aspect-square rounded-xl overflow-hidden bg-zinc-800 border border-atelier-border/30">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={url} alt={label} className="w-full h-full object-cover" />
+      <div className="absolute bottom-0 inset-x-0 p-1.5 bg-black/60 text-center">
+        <span className="text-[10px] uppercase tracking-widest text-atelier-muted">{label}</span>
+      </div>
     </div>
   );
 }
@@ -98,13 +84,19 @@ function ProfileContent() {
   const fetchUserData = async (userId: string) => {
     setLoading(true);
     // Fetch profile
-    let { data: prof, error: profErr } = await supabase.from('profiles').select('*').eq('id', userId).single();
-    if (profErr && profErr.code === 'PGRST116') {
-      // Profile doesn't exist yet, we should probably create an empty one or ask user to fill details
-      prof = null; 
-    } else {
-      setProfile(prof);
+    let { data: prof } = await supabase.from('profiles').select('*').eq('id', userId).maybeSingle();
+    
+    if (!prof) {
+      // Profile doesn't exist â€“ create one from auth session data
+      const { data: { user } } = await supabase.auth.getUser();
+      const { data: newProf } = await supabase.from('profiles')
+        .insert([{ id: userId, email: user?.email, name: user?.email?.split('@')[0] }])
+        .select()
+        .single();
+      prof = newProf;
     }
+    
+    setProfile(prof);
 
     // Fetch transactions
     const { data: txs } = await supabase.from('transactions').select('*').eq('profile_id', userId).order('created_at', { ascending: false });
@@ -141,17 +133,18 @@ function ProfileContent() {
     setTransactions([]);
   };
 
-  const processSubscription = async () => {
-    if (!profile) return;
+  const processSubscription = async (paystackRef: string) => {
+    if (!session) return;
     
     const amount = planParam === "yearly" ? 400 : 50;
     const type = planParam === "yearly" ? "yearly_sub" : "monthly_sub";
     
     // 1. Record transaction
     await supabase.from('transactions').insert([{
-      profile_id: profile.id,
+      profile_id: session.user.id,
       amount,
-      type
+      type,
+      paystack_ref: paystackRef
     }]);
 
     // 2. Update profile subscription
@@ -162,13 +155,29 @@ function ProfileContent() {
     await supabase.from('profiles').update({
       subscription_status: planParam === "yearly" ? "yearly" : "monthly",
       subscription_period_end: endDate.toISOString()
-    }).eq('id', profile.id);
+    }).eq('id', session.user.id);
 
     setShowCheckout(false);
-    fetchUserData(profile.id); // Refresh
-    
-    // Clean URL
+    fetchUserData(session.user.id);
     router.replace("/profile", undefined);
+  };
+
+  const handleSubscriptionClick = async () => {
+    if (!session) return;
+    const amount = planParam === "yearly" ? 400 : 50;
+    try {
+      await openPaystack({
+        email: session.user.email!,
+        amountGHS: amount,
+        onSuccess: (ref) => processSubscription(ref),
+        onCancel: () => {
+          setShowCheckout(false);
+          router.replace("/profile", undefined);
+        },
+      });
+    } catch {
+      setShowCheckout(false);
+    }
   };
 
   if (loading && !session && !isLogin) {
@@ -232,15 +241,21 @@ function ProfileContent() {
   return (
     <div className="min-h-screen pt-24 px-4 md:px-8 pb-32">
       {showCheckout && (
-        <MockPaystackModal 
-          amount={planParam === "yearly" ? 400 : 50} 
-          plan={planParam || "subscription"} 
-          onClose={() => {
-            setShowCheckout(false);
-            router.replace("/profile", undefined);
-          }}
-          onSuccess={processSubscription}
-        />
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+          <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="bg-zinc-900 border border-atelier-border rounded-3xl p-8 max-w-sm w-full text-center">
+            <h2 className="text-xl font-serif text-atelier-fg mb-2">{planParam === 'yearly' ? 'Atelier Premium' : 'Signature Monthly'}</h2>
+            <p className="text-atelier-muted text-sm mb-6">You will be charged â‚µ{planParam === 'yearly' ? 400 : 50} via Paystack.</p>
+            <button
+              onClick={handleSubscriptionClick}
+              className="w-full py-4 bg-atelier-accent text-black rounded-full font-medium tracking-wide hover:scale-[1.02] transition-transform mb-3"
+            >
+              Pay â‚µ{planParam === 'yearly' ? 400 : 50} Now
+            </button>
+            <button onClick={() => { setShowCheckout(false); router.replace('/profile', undefined); }} className="text-sm text-atelier-muted hover:text-white transition-colors">
+              Cancel
+            </button>
+          </motion.div>
+        </div>
       )}
 
       <div className="max-w-4xl mx-auto grid grid-cols-1 md:grid-cols-[1fr_2fr] gap-8">
@@ -278,38 +293,48 @@ function ProfileContent() {
 
         {/* Right Col: History */}
         <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, delay: 0.15 }} className="space-y-8">
-          
           <div className="glass-panel p-8 rounded-3xl border border-atelier-border">
             <h2 className="text-xl font-serif text-atelier-fg mb-6 flex items-center gap-2">
               <Clock className="w-5 h-5 text-atelier-muted" />
-              Payment History
+              Session History
             </h2>
-
             {transactions.length > 0 ? (
               <div className="space-y-4">
                 {transactions.map((tx) => (
-                  <div key={tx.id} className="flex items-center justify-between p-4 bg-black/30 rounded-2xl border border-atelier-border/30">
-                    <div>
-                      <p className="font-medium text-atelier-fg capitalize">{tx.type.replace('_', ' ')}</p>
-                      <p className="text-xs text-atelier-muted mt-1">{new Date(tx.created_at).toLocaleDateString()}</p>
+                  <div key={tx.id} className="p-4 bg-black/30 rounded-2xl border border-atelier-border/30">
+                    <div className="flex items-center justify-between mb-3">
+                      <div>
+                        <p className="font-medium text-atelier-fg capitalize">{tx.type.replace(/_/g, ' ')}</p>
+                        <p className="text-xs text-atelier-muted mt-0.5">{new Date(tx.created_at).toLocaleString()}</p>
+                      </div>
+                      <div className="text-right">
+                        {tx.amount > 0 && <div className="text-lg font-serif text-atelier-accent">{'\u20b5'}{tx.amount}</div>}
+                        {tx.paystack_ref && <div className="text-xs text-atelier-muted font-mono mt-0.5">{tx.paystack_ref.slice(0, 16)}...</div>}
+                      </div>
                     </div>
-                    <div className="text-lg font-serif">₵{tx.amount}</div>
+                    {(tx.portrait_path || tx.result_url) && (
+                      <div className="grid grid-cols-2 gap-3 mt-3">
+                        {tx.portrait_path && (<PortraitImage storagePath={tx.portrait_path} label="Portrait" />)}
+                        {tx.result_url && (
+                          <div className="relative aspect-square rounded-xl overflow-hidden bg-zinc-800 border border-atelier-accent/20">
+                            <img src={tx.result_url} alt="AI Result" className="w-full h-full object-cover" onError={(e) => { const el = (e.target as HTMLImageElement).parentElement!; el.innerHTML = '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:11px;color:#555;text-align:center;padding:8px">Result expired</div>'; }} />
+                            <div className="absolute bottom-0 inset-x-0 p-1.5 bg-black/60 text-center"><span className="text-[10px] uppercase tracking-widest text-atelier-accent">AI Result</span></div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             ) : (
               <div className="text-center py-10 bg-black/20 rounded-2xl border border-dashed border-atelier-border">
-                <p className="text-atelier-muted mb-4">No payments yet</p>
-                <Link href="/pricing">
-                  <button className="px-6 py-2 border border-atelier-border text-xs uppercase tracking-widest rounded-full hover:bg-white/5 transition-colors">
-                    View Plans
-                  </button>
-                </Link>
+                <p className="text-atelier-muted mb-4">No sessions yet</p>
+                <Link href="/pricing"><button className="px-6 py-2 border border-atelier-border text-xs uppercase tracking-widest rounded-full hover:bg-white/5 transition-colors">View Plans</button></Link>
               </div>
             )}
           </div>
 
-          {/* CTA */}
+          {/* CTA" */}
           <div className="text-center pt-4">
             <Link href="/try-on">
               <button className="px-8 py-4 bg-atelier-fg text-atelier-bg rounded-full font-medium tracking-wide hover:scale-105 transition-transform flex items-center gap-2 mx-auto">
@@ -332,3 +357,4 @@ export default function ProfilePage() {
     </Suspense>
   );
 }
+
